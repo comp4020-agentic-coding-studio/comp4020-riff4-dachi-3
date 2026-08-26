@@ -21,6 +21,34 @@ if (!stageEl || !hintEl) throw new Error("Aurora Keys: #stage or #hint missing f
 const stage: HTMLDivElement = stageEl;
 const hint: HTMLParagraphElement = hintEl;
 
+// --- pitch range ------------------------------------------------------------
+// The scale itself stays fixed (that's what makes every combination sound
+// right); octaveShift only widens how much of the register a player can
+// reach, applied when a voice is created so already-sounding notes keep the
+// pitch they started at.
+let octaveShift = 0;
+const octaveLabel = document.querySelector<HTMLSpanElement>("#octave-label");
+const octaveDownBtn = document.querySelector<HTMLButtonElement>("#octave-down");
+const octaveUpBtn = document.querySelector<HTMLButtonElement>("#octave-up");
+
+function freqFor(index: number): number {
+  return SCALE[index]!.freq * 2 ** octaveShift;
+}
+
+function setOctave(delta: number): void {
+  octaveShift = Math.max(-2, Math.min(2, octaveShift + delta));
+  if (octaveLabel) octaveLabel.textContent = `range ${octaveShift > 0 ? "+" : ""}${octaveShift}`;
+}
+
+octaveDownBtn?.addEventListener("click", () => setOctave(-1));
+octaveUpBtn?.addEventListener("click", () => setOctave(1));
+window.addEventListener("keydown", (event) => {
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  const key = event.key.toLowerCase();
+  if (key === "z") setOctave(-1);
+  if (key === "x") setOctave(1);
+});
+
 const pads = SCALE.map((def, index) => {
   const pad = document.createElement("button");
   pad.type = "button";
@@ -49,6 +77,16 @@ const clamp01 = (value: number): number => Math.min(1, Math.max(0, value));
 let audioCtx: AudioContext | null = null;
 let masterGain: GainNode | null = null;
 let sendGain: GainNode | null = null;
+
+// A persistent background pair, always running once audio starts but silent
+// until a note is held: it retunes toward whichever note was last played and
+// fades back out a couple of seconds after the last release, so the
+// instrument keeps a trace of what you just did rather than going fully
+// silent between notes.
+let droneOscA: OscillatorNode | null = null;
+let droneOscB: OscillatorNode | null = null;
+let droneGain: GainNode | null = null;
+let droneFadeTimer: number | null = null;
 
 function createReverbImpulse(ctx: AudioContext, duration = 2.8, decay = 3.2): AudioBuffer {
   const length = Math.floor(ctx.sampleRate * duration);
@@ -88,10 +126,52 @@ function ensureAudio(): AudioContext {
   convolver.connect(wet);
   wet.connect(master);
 
+  const drone = ctx.createGain();
+  drone.gain.value = 0;
+  const droneFilter = ctx.createBiquadFilter();
+  droneFilter.type = "lowpass";
+  droneFilter.frequency.value = 700;
+  const oscA = ctx.createOscillator();
+  oscA.type = "sine";
+  oscA.frequency.value = SCALE[0]!.freq / 2;
+  const oscB = ctx.createOscillator();
+  oscB.type = "sine";
+  oscB.frequency.value = (SCALE[0]!.freq / 2) * 1.004;
+  oscA.connect(droneFilter);
+  oscB.connect(droneFilter);
+  droneFilter.connect(drone);
+  drone.connect(send);
+  drone.connect(master);
+  oscA.start(ctx.currentTime);
+  oscB.start(ctx.currentTime);
+
   audioCtx = ctx;
   masterGain = master;
   sendGain = send;
+  droneOscA = oscA;
+  droneOscB = oscB;
+  droneGain = drone;
   return ctx;
+}
+
+function updateDrone(freq: number): void {
+  if (!audioCtx || !droneOscA || !droneOscB || !droneGain) return;
+  const now = audioCtx.currentTime;
+  const target = freq / 2;
+  droneOscA.frequency.setTargetAtTime(target, now, 3);
+  droneOscB.frequency.setTargetAtTime(target * 1.004, now, 3);
+  droneGain.gain.setTargetAtTime(0.16, now, 1.5);
+  if (droneFadeTimer !== null) {
+    clearTimeout(droneFadeTimer);
+    droneFadeTimer = null;
+  }
+}
+
+function scheduleDroneFade(): void {
+  if (droneFadeTimer !== null) clearTimeout(droneFadeTimer);
+  droneFadeTimer = window.setTimeout(() => {
+    if (audioCtx && droneGain) droneGain.gain.setTargetAtTime(0, audioCtx.currentTime, 2);
+  }, 2000);
 }
 
 // One voice per sounding note: a triangle fundamental plus a quiet detuned
@@ -200,6 +280,223 @@ function clearVoiceLevel(index: number, voiceId: string): void {
   applyPadLevel(index);
 }
 
+// --- loop recording -----------------------------------------------------------
+// idle -> recording -> playing -> idle. Recording captures every real
+// press/move/release as an offset from the moment recording started;
+// playback replays them on a repeating timer against pressPad/movePad/
+// releasePad themselves, under a voiceId scoped to that loop cycle so a
+// looped note never collides with a live one on the same key. sourceId is
+// checked against the "loop:" prefix so played-back notes are never
+// re-recorded into the loop.
+type LoopEventType = "press" | "move" | "release";
+interface LoopEvent {
+  t: number;
+  type: LoopEventType;
+  index: number;
+  level: number;
+  id: string;
+}
+
+let loopState: "idle" | "recording" | "playing" = "idle";
+let loopEvents: LoopEvent[] = [];
+let loopStartTime = 0;
+let loopDuration = 0;
+let loopTimeouts: number[] = [];
+let loopCycleCounter = 0;
+
+const loopBtn = document.querySelector<HTMLButtonElement>("#loop-btn");
+const loopClearBtn = document.querySelector<HTMLButtonElement>("#loop-clear");
+const loopStatus = document.querySelector<HTMLParagraphElement>("#loop-status");
+
+function recordEvent(type: LoopEventType, index: number, level: number, sourceId: string): void {
+  if (loopState !== "recording") return;
+  if (sourceId.startsWith("loop:")) return;
+  loopEvents.push({ t: performance.now() - loopStartTime, type, index, level, id: sourceId });
+}
+
+function clearLoopTimeouts(): void {
+  for (const id of loopTimeouts) clearTimeout(id);
+  loopTimeouts = [];
+}
+
+function scheduleLoopCycle(): void {
+  clearLoopTimeouts();
+  const cycle = loopCycleCounter++;
+  for (const ev of loopEvents) {
+    const scopedId = `loop:${cycle}:${ev.id}`;
+    loopTimeouts.push(
+      window.setTimeout(() => {
+        if (ev.type === "press") pressPad(ev.index, scopedId, ev.level);
+        else if (ev.type === "move") movePad(ev.index, scopedId, ev.level);
+        else releasePad(ev.index, scopedId);
+      }, ev.t),
+    );
+  }
+  loopTimeouts.push(
+    window.setTimeout(() => {
+      if (loopState === "playing") scheduleLoopCycle();
+    }, loopDuration),
+  );
+}
+
+function updateLoopUi(): void {
+  if (loopBtn) {
+    loopBtn.textContent =
+      loopState === "idle" ? "● record" : loopState === "recording" ? "■ stop & loop" : "■ stop loop";
+  }
+  if (loopStatus) {
+    loopStatus.textContent =
+      loopState === "recording" ? "recording…" : loopState === "playing" ? "looping" : "";
+  }
+}
+
+loopBtn?.addEventListener("click", () => {
+  ensureAudio();
+  if (loopState === "idle") {
+    loopState = "recording";
+    loopEvents = [];
+    loopStartTime = performance.now();
+  } else if (loopState === "recording") {
+    loopDuration = Math.max(300, performance.now() - loopStartTime);
+    loopState = loopEvents.length > 0 ? "playing" : "idle";
+    if (loopState === "playing") scheduleLoopCycle();
+  } else {
+    loopState = "idle";
+    clearLoopTimeouts();
+  }
+  updateLoopUi();
+});
+
+loopClearBtn?.addEventListener("click", () => {
+  loopState = "idle";
+  loopEvents = [];
+  clearLoopTimeouts();
+  updateLoopUi();
+});
+
+// --- loop chart (K-line view) ------------------------------------------------
+// A candlestick reading of the instrument itself: pitch stands in for price,
+// each candle is a fixed slice of wall-clock time, and every press/move (live
+// or a loop cycle replaying through the same pressPad/movePad calls) moves
+// the "price" for that slice. It never resets between a live phrase and a
+// looped one, so the chart reads as one continuous recording of whatever the
+// instrument has been doing.
+const chartEl = document.querySelector<HTMLCanvasElement>("#loop-chart");
+const chartCtx = chartEl?.getContext("2d") ?? null;
+const chartColors = getComputedStyle(document.documentElement);
+const CHART_GOOD = chartColors.getPropertyValue("--good").trim() || "#38e6b5";
+const CHART_BAD = chartColors.getPropertyValue("--bad").trim() || "#ff6b6b";
+const CHART_CANDLE_INTERVAL_MS = 220;
+const CHART_CANDLE_SLOT_PX = 6;
+const CHART_BASE_FREQ = SCALE[0]!.freq / 4;
+
+interface ChartCandle {
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+}
+
+let chartCandles: ChartCandle[] = [];
+let chartCurrentCandle: ChartCandle | null = null;
+let chartCandleElapsedMs = 0;
+let chartLastPrice: number | null = null;
+let chartLastFrameTime: number | null = null;
+
+function priceFor(index: number): number {
+  return Math.log2(freqFor(index) / CHART_BASE_FREQ);
+}
+
+function sizeChartCanvas(): void {
+  if (!chartEl) return;
+  const rect = chartEl.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  chartEl.width = Math.max(1, Math.round(rect.width * dpr));
+  chartEl.height = Math.max(1, Math.round(rect.height * dpr));
+  chartCtx?.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+
+function maxChartCandles(): number {
+  if (!chartEl) return 1;
+  const rect = chartEl.getBoundingClientRect();
+  return Math.max(1, Math.floor(rect.width / CHART_CANDLE_SLOT_PX));
+}
+
+function updateChartCandles(dtMs: number): void {
+  if (chartLastPrice === null) return;
+  if (!chartCurrentCandle) {
+    chartCurrentCandle = { open: chartLastPrice, high: chartLastPrice, low: chartLastPrice, close: chartLastPrice };
+    chartCandleElapsedMs = 0;
+  }
+  chartCurrentCandle.high = Math.max(chartCurrentCandle.high, chartLastPrice);
+  chartCurrentCandle.low = Math.min(chartCurrentCandle.low, chartLastPrice);
+  chartCurrentCandle.close = chartLastPrice;
+  chartCandleElapsedMs += dtMs;
+  if (chartCandleElapsedMs >= CHART_CANDLE_INTERVAL_MS) {
+    chartCandles.push(chartCurrentCandle);
+    const cap = maxChartCandles();
+    if (chartCandles.length > cap) chartCandles = chartCandles.slice(chartCandles.length - cap);
+    chartCurrentCandle = null;
+  }
+}
+
+function drawLoopChart(): void {
+  if (!chartEl || !chartCtx) return;
+  const rect = chartEl.getBoundingClientRect();
+  const width = rect.width;
+  const height = rect.height;
+  chartCtx.clearRect(0, 0, width, height);
+
+  const all = chartCurrentCandle ? [...chartCandles, chartCurrentCandle] : chartCandles;
+  if (all.length === 0) return;
+
+  let min = Infinity;
+  let max = -Infinity;
+  for (const candle of all) {
+    min = Math.min(min, candle.low);
+    max = Math.max(max, candle.high);
+  }
+  if (min === max) {
+    min -= 1;
+    max += 1;
+  }
+  const headroom = (max - min) * 0.15;
+  min -= headroom;
+  max += headroom;
+
+  const yFor = (value: number) => height - ((value - min) / (max - min)) * height;
+  const bodyWidth = Math.max(2, CHART_CANDLE_SLOT_PX - 2);
+  all.forEach((candle, i) => {
+    const x = width - (all.length - i) * CHART_CANDLE_SLOT_PX + CHART_CANDLE_SLOT_PX / 2;
+    if (x < -CHART_CANDLE_SLOT_PX) return;
+    const color = candle.close >= candle.open ? CHART_GOOD : CHART_BAD;
+    chartCtx.strokeStyle = color;
+    chartCtx.fillStyle = color;
+    chartCtx.beginPath();
+    chartCtx.moveTo(x, yFor(candle.high));
+    chartCtx.lineTo(x, yFor(candle.low));
+    chartCtx.stroke();
+    const bodyTop = yFor(Math.max(candle.open, candle.close));
+    const bodyBottom = yFor(Math.min(candle.open, candle.close));
+    chartCtx.fillRect(x - bodyWidth / 2, bodyTop, bodyWidth, Math.max(1, bodyBottom - bodyTop));
+  });
+}
+
+function chartFrame(time: number): void {
+  if (chartLastFrameTime !== null) {
+    updateChartCandles(time - chartLastFrameTime);
+    drawLoopChart();
+  }
+  chartLastFrameTime = time;
+  requestAnimationFrame(chartFrame);
+}
+
+if (chartEl) {
+  sizeChartCanvas();
+  window.addEventListener("resize", sizeChartCanvas);
+  requestAnimationFrame(chartFrame);
+}
+
 function firstInteraction(): void {
   if (hint.classList.contains("is-quiet")) return;
   hint.classList.add("is-quiet");
@@ -211,10 +508,13 @@ function pressPad(index: number, voiceId: string, level: number): void {
   firstInteraction();
   const ctx = ensureAudio();
   if (!masterGain || !sendGain) return;
-  const voice = new Voice(ctx, SCALE[index]!.freq, masterGain, sendGain);
+  const voice = new Voice(ctx, freqFor(index), masterGain, sendGain);
   voice.setLevel(level);
   activeVoices.set(voiceId, voice);
   setVoiceLevel(index, voiceId, level);
+  updateDrone(freqFor(index));
+  chartLastPrice = priceFor(index);
+  recordEvent("press", index, level, voiceId);
 }
 
 function movePad(index: number, voiceId: string, level: number): void {
@@ -222,6 +522,8 @@ function movePad(index: number, voiceId: string, level: number): void {
   if (!voice) return;
   voice.setLevel(level);
   setVoiceLevel(index, voiceId, level);
+  chartLastPrice = priceFor(index);
+  recordEvent("move", index, level, voiceId);
 }
 
 function releasePad(index: number, voiceId: string): void {
@@ -230,6 +532,8 @@ function releasePad(index: number, voiceId: string): void {
   voice.release();
   activeVoices.delete(voiceId);
   clearVoiceLevel(index, voiceId);
+  if (activeVoices.size === 0) scheduleDroneFade();
+  recordEvent("release", index, 0, voiceId);
 }
 
 function releaseAll(): void {
@@ -239,6 +543,14 @@ function releaseAll(): void {
   activeKeys.clear();
   padVoiceLevels.clear();
   pads.forEach((_, index) => setPadLevel(index, 0));
+  loopState = "idle";
+  clearLoopTimeouts();
+  updateLoopUi();
+  if (droneFadeTimer !== null) {
+    clearTimeout(droneFadeTimer);
+    droneFadeTimer = null;
+  }
+  if (audioCtx && droneGain) droneGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.3);
 }
 
 window.addEventListener("blur", releaseAll);
@@ -323,18 +635,9 @@ pads.forEach((pad, index) => {
   pad.addEventListener("click", (event) => {
     if (event.detail !== 0) return;
     firstInteraction();
-    const ctx = ensureAudio();
-    if (!masterGain || !sendGain) return;
     const voiceId = `pluck:${index}:${pluckCounter++}`;
-    const voice = new Voice(ctx, SCALE[index]!.freq, masterGain, sendGain);
-    voice.setLevel(0.6);
-    activeVoices.set(voiceId, voice);
-    setVoiceLevel(index, voiceId, 0.6);
-    setTimeout(() => {
-      voice.release();
-      activeVoices.delete(voiceId);
-      clearVoiceLevel(index, voiceId);
-    }, 220);
+    pressPad(index, voiceId, 0.6);
+    setTimeout(() => releasePad(index, voiceId), 220);
   });
 });
 

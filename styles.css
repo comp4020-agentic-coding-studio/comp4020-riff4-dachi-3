@@ -1,7 +1,10 @@
 :root {
   color-scheme: dark;
-  --bg-top: #0a0a16;
-  --bg-bottom: #05050c;
+  --bg-top: #0b2a2c;
+  --bg-bottom: #041012;
+  --accent: #2dd4c8;
+  --good: #38e6b5;
+  --bad: #ff6b6b;
 }
 
 * {
@@ -70,6 +73,52 @@ main {
 
 .hint.is-quiet {
   opacity: 0;
+}
+
+.controls {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.controls button {
+  font: inherit;
+  font-size: 0.8rem;
+  letter-spacing: 0.03em;
+  color: #eafffb;
+  background: rgba(45, 212, 200, 0.12);
+  border: 1px solid rgba(45, 212, 200, 0.5);
+  border-radius: 999px;
+  padding: 0.4rem 0.9rem;
+  cursor: pointer;
+}
+
+.controls button:hover {
+  background: rgba(45, 212, 200, 0.25);
+}
+
+.controls button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.octave-label {
+  font-size: 0.8rem;
+  color: #9ff2e8;
+  min-width: 4.5rem;
+  text-align: center;
+}
+
+.loop-chart {
+  display: block;
+  width: 100%;
+  max-width: 60rem;
+  height: 90px;
+  border-radius: 0.75rem;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(45, 212, 200, 0.25);
 }
 
 .stage {
